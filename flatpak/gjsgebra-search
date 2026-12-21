@@ -1,0 +1,6 @@
+#!/bin/sh
+# GJSGebra search provider: the light D-Bus service GNOME Shell activates when
+# the user searches in the overview. It spawns the full app when a result is
+# activated.
+exec gjs -m /app/share/gjsgebra/search-provider.js \
+  /app/share/gjsgebra/ggbcanvas.nocache.js

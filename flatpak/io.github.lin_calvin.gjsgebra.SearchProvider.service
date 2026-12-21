@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.lin_calvin.gjsgebra.SearchProvider
+Exec=/app/bin/gjsgebra-search

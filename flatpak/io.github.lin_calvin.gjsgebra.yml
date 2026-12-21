@@ -9,6 +9,8 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  # GNOME Shell search provider (see share/dbus-1/services below)
+  - --own-name=io.github.lin_calvin.gjsgebra.SearchProvider
 
 modules:
   - name: gjsgebra
@@ -23,6 +25,9 @@ modules:
       - install -Dm644 io.github.lin_calvin.gjsgebra.desktop /app/share/applications/io.github.lin_calvin.gjsgebra.desktop
       - install -Dm644 io.github.lin_calvin.gjsgebra.metainfo.xml /app/share/metainfo/io.github.lin_calvin.gjsgebra.metainfo.xml
       - install -Dm644 io.github.lin_calvin.gjsgebra.svg /app/share/icons/hicolor/scalable/apps/io.github.lin_calvin.gjsgebra.svg
+      - install -Dm755 gjsgebra-search /app/bin/gjsgebra-search
+      - install -Dm644 io.github.lin_calvin.gjsgebra-search-provider.ini /app/share/gnome-shell/search-providers/io.github.lin_calvin.gjsgebra-search-provider.ini
+      - install -Dm644 io.github.lin_calvin.gjsgebra.SearchProvider.service /app/share/dbus-1/services/io.github.lin_calvin.gjsgebra.SearchProvider.service
     sources:
       - type: dir
         path: staging

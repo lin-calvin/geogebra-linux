@@ -15,49 +15,52 @@ import { loadStrings } from './strings.js';
 
 const modulePath = ARGV[0];
 if (!modulePath) {
-    printerr('usage: gjs -m gtk-app.js <ggbcanvas.nocache.js>');
+    printerr('usage: gjs -m gtk-app.js <ggbcanvas.nocache.js> [--calc|--plot|--search <text>]');
     imports.system.exit(1);
 }
 
-// --- Giac CAS (WebAssembly) -------------------------------------------------
-// Loaded before the kernel starts, so CAS commands work from the first
-// evaluation; the backend reaches it through the global `ggbCas`.
 const hostDir = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
-const casGlue = GLib.getenv('GJSGEBRA_CAS_GLUE') || hostDir + '/giac-glue.js';
-const casWasm = GLib.getenv('GJSGEBRA_CAS_WASM') || hostDir + '/giac.wasm';
-let casReady = false;
-try {
-    casReady = loadCas(casGlue, casWasm);
-} catch (e) {
-    printerr('cas: unavailable (' + e.message + '); CAS commands stay numeric');
-}
 
-// --- load the GWT-compiled kernel + app ------------------------------------
-installBrowserShim('file://' + modulePath);
-// English UI strings for the kernel's Localization
-loadStrings(hostDir + '/menu.properties');
-installCairoHost();
-const [ok, bytes] = GLib.file_get_contents(modulePath);
-if (!ok) {
-    printerr('cannot read ' + modulePath);
-    imports.system.exit(1);
+let casReady = false;
+let kernelBooted = false;
+
+// Giac CAS (WebAssembly) + the GWT-compiled kernel. Deferred so that the search
+// provider (--search-provider) can run without loading either of them.
+function bootKernel() {
+    if (kernelBooted) {
+        return;
+    }
+    kernelBooted = true;
+    const casGlue = GLib.getenv('GJSGEBRA_CAS_GLUE') || hostDir + '/giac-glue.js';
+    const casWasm = GLib.getenv('GJSGEBRA_CAS_WASM') || hostDir + '/giac.wasm';
+    try {
+        casReady = loadCas(casGlue, casWasm);
+    } catch (e) {
+        printerr('cas: unavailable (' + e.message + '); CAS commands stay numeric');
+    }
+    installBrowserShim('file://' + modulePath);
+    // English UI strings for the kernel's Localization
+    loadStrings(hostDir + '/menu.properties');
+    installCairoHost();
+    const [ok, bytes] = GLib.file_get_contents(modulePath);
+    if (!ok) {
+        printerr('cannot read ' + modulePath);
+        imports.system.exit(1);
+    }
+    (0, eval)(new TextDecoder('utf-8').decode(bytes));
+    GgbApp.init();
+    // only turn CAS on once we know there is an engine behind it: without one the
+    // kernel would answer "?" instead of falling back to the numeric variant
+    GgbApp.setCasEnabled(casReady);
+    GgbApp.evalCommand('A=(1,2)');
+    GgbApp.evalCommand('f(x)=x^2');
+    GgbApp.evalCommand('s=Line(A,(3,1))');
 }
-(0, eval)(new TextDecoder('utf-8').decode(bytes));
-GgbApp.init();
-// only turn CAS on once we know there is an engine behind it: without one the
-// kernel would answer "?" instead of falling back to the numeric variant
-GgbApp.setCasEnabled(casReady);
-GgbApp.evalCommand('A=(1,2)');
-GgbApp.evalCommand('f(x)=x^2');
-GgbApp.evalCommand('s=Line(A,(3,1))');
 
 const FUNCTIONS = loadFunctions(import.meta.url);
 
-
-const app = new Adw.Application({
-    application_id: 'io.github.lin_calvin.gjsgebra',
-    flags: Gio.ApplicationFlags.NON_UNIQUE,
-});
+let app = null;
+let pendingAction = null;
 
 let win = null;
 let area = null;
@@ -994,6 +997,15 @@ function buildUI() {
     win.set_content(toastOverlay);
     win.present();
 
+    if (pendingAction) {
+        const action = pendingAction;
+        pendingAction = null;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            applyLaunchAction(action);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     // canvas is transparent so the libadwaita background shows through; only
     // axes/grid colours follow the theme
     const styleManager = Adw.StyleManager.get_default();
@@ -1094,13 +1106,11 @@ function doSave() {
     }
 }
 
-function addAction(name, callback) {
-    const action = new Gio.SimpleAction({ name });
-    action.connect('activate', callback);
-    app.add_action(action);
-}
+const pendingActions = [];
 
-app.connect('activate', buildUI);
+function addAction(name, callback) {
+    pendingActions.push([name, callback]);
+}
 
 addAction('new', doNew);
 addAction('open', doOpen);
@@ -1134,9 +1144,66 @@ addAction('about', () => {
     about.present();
 });
 
-app.set_accels_for_action('app.new', ['<Control>n']);
-app.set_accels_for_action('app.open', ['<Control>o']);
-app.set_accels_for_action('app.save', ['<Control>s']);
-app.set_accels_for_action('app.save-as', ['<Control><Shift>s']);
+function parseLaunchArgs(args) {
+    const launch = { action: null };
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if ((arg === '--calc' || arg === '--plot' || arg === '--search')
+            && i + 1 < args.length) {
+            launch.action = { kind: arg.slice(2), text: args[++i] };
+        }
+    }
+    return launch;
+}
 
-app.run(ARGV);
+/** Applies what the shell asked the app to do (search provider, command line). */
+function applyLaunchAction(action) {
+    if (!action) {
+        return;
+    }
+    if (action.kind === 'calc') {
+        mainStack.set_visible_child_name('calculator');
+        calcEntry.set_text(action.text);
+        submitRepl();
+        calcEntry.grab_focus();
+    } else if (action.kind === 'plot') {
+        mainStack.set_visible_child_name('graphing');
+        const expr = action.text.replace(/^\s*y\s*=\s*/i, '');
+        // as an expression first, so GeoGebra picks a free label instead of
+        // overwriting an existing f(x)
+        if (!String(GgbApp.evalCommand(expr)).startsWith('ok')) {
+            GgbApp.evalCommand('f(x)=' + expr);
+        }
+        refreshAlgebra();
+        redraw();
+    } else if (action.kind === 'search') {
+        mainStack.set_visible_child_name('graphing');
+        if (algebraEntry) {
+            algebraEntry.set_text(action.text);
+            algebraEntry.grab_focus();
+        }
+    }
+}
+
+function startGui(action) {
+    pendingAction = action || null;
+    bootKernel();
+    app = new Adw.Application({
+        application_id: 'io.github.lin_calvin.gjsgebra',
+        flags: Gio.ApplicationFlags.NON_UNIQUE,
+    });
+    app.connect('activate', buildUI);
+    for (const [name, callback] of pendingActions) {
+        const item = new Gio.SimpleAction({ name });
+        item.connect('activate', callback);
+        app.add_action(item);
+    }
+    app.set_accels_for_action('app.new', ['<Control>n']);
+    app.set_accels_for_action('app.open', ['<Control>o']);
+    app.set_accels_for_action('app.save', ['<Control>s']);
+    app.set_accels_for_action('app.save-as', ['<Control><Shift>s']);
+    // our own arguments were parsed above; GApplication only gets argv[0]
+    app.run(['gjsgebra']);
+}
+
+startGui(parseLaunchArgs(ARGV.slice(1)).action);
