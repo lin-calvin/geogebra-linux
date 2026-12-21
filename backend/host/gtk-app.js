@@ -52,9 +52,6 @@ function bootKernel() {
     // only turn CAS on once we know there is an engine behind it: without one the
     // kernel would answer "?" instead of falling back to the numeric variant
     GgbApp.setCasEnabled(casReady);
-    GgbApp.evalCommand('A=(1,2)');
-    GgbApp.evalCommand('f(x)=x^2');
-    GgbApp.evalCommand('s=Line(A,(3,1))');
 }
 
 const FUNCTIONS = loadFunctions(import.meta.url);

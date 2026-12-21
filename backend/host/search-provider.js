@@ -130,9 +130,12 @@ const implementation = {
     },
 
     GetSubsearchResultSet(previous, terms) {
-        // the contract allows a smaller set, but not a different one
-        const fresh = resultsFor(terms);
-        return fresh.filter((id) => (previous || []).includes(id));
+        // Recompute instead of narrowing previous: the result id contains the
+        // expression, so it only appears once the expression becomes valid (and
+        // then differs from anything previous). Filtering against an empty
+        // prefix result set would mean an expression typed character by
+        // character never produces a result, while pasting it works.
+        return resultsFor(terms);
     },
 
     GetResultMetas(identifiers) {

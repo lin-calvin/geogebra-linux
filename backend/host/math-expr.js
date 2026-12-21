@@ -4,6 +4,10 @@
 // D-Bus activated on the first keystroke in the overview, and booting the GWT
 // kernel plus Giac there would take seconds. The app does the real evaluation
 // once a result is activated. Angle unit is degrees, matching GeoGebra's default.
+//
+// Parsing is separated from evaluation: whether something is a function of x
+// must be a purely syntactic question, since its domain (ln(x), sqrt(x-1), ...)
+// cannot be sampled reliably.
 
 const DEG = Math.PI / 180;
 
@@ -117,13 +121,12 @@ function tokenize(text) {
 }
 
 /**
- * Evaluates an arithmetic expression in degrees.
+ * Parses an arithmetic expression into an AST, without evaluating it.
  *
  * @param text expression
- * @param vars values for plain identifiers (e.g. { x: 2 })
- * @return the value, or null if the text is not a valid expression
+ * @return the AST root, or null if the text is not syntactically valid
  */
-export function evaluate(text, vars = {}) {
+function parse(text) {
     const tokens = tokenize(String(text));
     if (!tokens || tokens.length === 0) {
         return null;
@@ -133,42 +136,34 @@ export function evaluate(text, vars = {}) {
     const take = () => tokens[pos++];
 
     function parseExpression() {
-        let value = parseTerm();
+        let node = parseTerm();
         for (;;) {
             const t = peek();
             if (t && t.type === 'op' && (t.value === '+' || t.value === '-')) {
                 take();
-                const rhs = parseTerm();
-                value = t.value === '+' ? value + rhs : value - rhs;
+                node = { kind: 'binary', op: t.value, left: node, right: parseTerm() };
                 continue;
             }
-            return value;
+            return node;
         }
     }
 
     function parseTerm() {
-        let value = parseUnary();
+        let node = parseUnary();
         for (;;) {
             const t = peek();
             if (t && t.type === 'op' && (t.value === '*' || t.value === '/' || t.value === '%')) {
                 take();
-                const rhs = parseUnary();
-                if (t.value === '*') {
-                    value *= rhs;
-                } else if (t.value === '/') {
-                    value /= rhs;
-                } else {
-                    value %= rhs;
-                }
+                node = { kind: 'binary', op: t.value, left: node, right: parseUnary() };
                 continue;
             }
             // implicit multiplication: 2pi, 3(4+5), 2x
             if (t && (t.type === 'number' || t.type === 'name'
                 || (t.type === 'op' && t.value === '('))) {
-                value *= parseUnary();
+                node = { kind: 'binary', op: '*', left: node, right: parseUnary() };
                 continue;
             }
-            return value;
+            return node;
         }
     }
 
@@ -176,8 +171,7 @@ export function evaluate(text, vars = {}) {
         const t = peek();
         if (t && t.type === 'op' && (t.value === '-' || t.value === '+')) {
             take();
-            const value = parseUnary();
-            return t.value === '-' ? -value : value;
+            return { kind: 'unary', op: t.value, operand: parseUnary() };
         }
         return parsePower();
     }
@@ -187,7 +181,7 @@ export function evaluate(text, vars = {}) {
         const t = peek();
         if (t && t.type === 'op' && t.value === '^') {
             take();
-            return Math.pow(base, parseUnary());
+            return { kind: 'binary', op: '^', left: base, right: parseUnary() };
         }
         return base;
     }
@@ -195,18 +189,18 @@ export function evaluate(text, vars = {}) {
     function parsePrimary() {
         const t = take();
         if (!t) {
-            return NaN;
+            throw new Error('unexpected end');
         }
         if (t.type === 'number') {
-            return t.value;
+            return { kind: 'number', value: t.value };
         }
         if (t.type === 'op' && t.value === '(') {
-            const value = parseExpression();
+            const node = parseExpression();
             const close = take();
             if (!close || close.type !== 'op' || close.value !== ')') {
                 throw new Error('unbalanced');
             }
-            return value;
+            return node;
         }
         if (t.type === 'name') {
             if (peek() && peek().type === 'op' && peek().value === '(') {
@@ -223,42 +217,122 @@ export function evaluate(text, vars = {}) {
                 if (!close || close.type !== 'op' || close.value !== ')') {
                     throw new Error('unbalanced');
                 }
-                const fn = FUNCTIONS[t.value];
-                if (!fn) {
-                    throw new Error('unknown function');
-                }
-                return fn(...args);
+                return { kind: 'call', name: t.value, args };
             }
-            if (Object.prototype.hasOwnProperty.call(vars, t.value)) {
-                return vars[t.value];
-            }
-            if (Object.prototype.hasOwnProperty.call(CONSTANTS, t.value)) {
-                return CONSTANTS[t.value];
-            }
-            throw new Error('unknown name');
+            return { kind: 'name', name: t.value };
         }
         throw new Error('unexpected token');
     }
 
     try {
-        const value = parseExpression();
-        if (pos !== tokens.length) {
+        const node = parseExpression();
+        if (pos !== tokens.length || node === null) {
             return null;
         }
+        return node;
+    } catch (e) {
+        return null;
+    }
+}
+
+function evaluateNode(node, vars) {
+    switch (node.kind) {
+    case 'number':
+        return node.value;
+    case 'name':
+        if (Object.prototype.hasOwnProperty.call(vars, node.name)) {
+            return vars[node.name];
+        }
+        if (Object.prototype.hasOwnProperty.call(CONSTANTS, node.name)) {
+            return CONSTANTS[node.name];
+        }
+        throw new Error('unknown name');
+    case 'call': {
+        const fn = FUNCTIONS[node.name];
+        if (!fn) {
+            throw new Error('unknown function');
+        }
+        return fn(...node.args.map((arg) => evaluateNode(arg, vars)));
+    }
+    case 'unary': {
+        const value = evaluateNode(node.operand, vars);
+        return node.op === '-' ? -value : value;
+    }
+    case 'binary': {
+        const left = evaluateNode(node.left, vars);
+        const right = evaluateNode(node.right, vars);
+        switch (node.op) {
+        case '+': return left + right;
+        case '-': return left - right;
+        case '*': return left * right;
+        case '/': return left / right;
+        case '%': return left % right;
+        case '^': return Math.pow(left, right);
+        default: throw new Error('unknown operator');
+        }
+    }
+    default:
+        throw new Error('unknown node');
+    }
+}
+
+/**
+ * Evaluates an arithmetic expression in degrees.
+ *
+ * @param text expression
+ * @param vars values for plain identifiers (e.g. { x: 2 })
+ * @return the value, or null if the text is not a valid expression
+ */
+export function evaluate(text, vars = {}) {
+    const node = parse(text);
+    if (!node) {
+        return null;
+    }
+    try {
+        const value = evaluateNode(node, vars);
         return Number.isFinite(value) ? value : null;
     } catch (e) {
         return null;
     }
 }
 
+/** @return whether the AST only uses x, known constants and known functions */
+function validatePlotNode(node, state) {
+    switch (node.kind) {
+    case 'number':
+        return true;
+    case 'name':
+        if (node.name === 'x') {
+            state.usesX = true;
+            return true;
+        }
+        return Object.prototype.hasOwnProperty.call(CONSTANTS, node.name);
+    case 'call':
+        if (!Object.prototype.hasOwnProperty.call(FUNCTIONS, node.name) || node.args.length === 0) {
+            return false;
+        }
+        return node.args.every((arg) => validatePlotNode(arg, state));
+    case 'unary':
+        return validatePlotNode(node.operand, state);
+    case 'binary':
+        return validatePlotNode(node.left, state) && validatePlotNode(node.right, state);
+    default:
+        return false;
+    }
+}
+
 /**
  * @param text candidate expression
- * @return whether it is a non-constant function of x
+ * @return whether it is syntactically a non-constant function of x; the
+ * domain is deliberately not evaluated
  */
 export function isFunctionOfX(text) {
-    const a = evaluate(text, { x: 0.5 });
-    const b = evaluate(text, { x: 1.7 });
-    return a !== null && b !== null && Math.abs(a - b) > 1e-12;
+    const node = parse(text);
+    if (!node) {
+        return false;
+    }
+    const state = { usesX: false };
+    return validatePlotNode(node, state) && state.usesX;
 }
 
 /** @return a short plain-text rendering of a number */
