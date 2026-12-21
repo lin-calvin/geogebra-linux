@@ -492,6 +492,19 @@ public class GGraphics2DGjs implements GGraphics2D {
 		// image objects are not wired to the host yet
 	}
 
+	// shadows are only drawn by the web canvas; the desktop backend ignores them
+	// too (GGraphics2DD), and the host context has no shadow API
+	@Override
+	public void setShadowProperties(String color, double shadowOffsetX,
+			double shadowOffsetY, double shadowBlur) {
+		// intentionally empty
+	}
+
+	@Override
+	public void clearShadow() {
+		// intentionally empty
+	}
+
 	// ---------------------------------------------------------------- extras
 
 	/** @return width of the surface in pixels */
